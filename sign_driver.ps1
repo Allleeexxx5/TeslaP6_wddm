@@ -47,8 +47,7 @@ if (-not (Test-Path $sysFile)) {
 
 $catFile = Get-ChildItem -Path $DriverDir -Filter "*.cat" | Select-Object -First 1
 if (-not $catFile) {
-    Write-Warning "No .cat file found in $DriverDir — skipping catalog signing. " +
-                   "The driver package may still fail installation if Windows checks the catalog."
+    Write-Warning "No .cat file found in $DriverDir - skipping catalog signing. The driver package may still fail installation if Windows checks the catalog."
 }
 
 # --- 1. Find or create the signing certificate ---
