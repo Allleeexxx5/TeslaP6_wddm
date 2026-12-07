@@ -155,9 +155,12 @@ identification:
 
 ## Tesla P6 (GP104)
 
+![GPU-Z showing NVIDIA Tesla P6 on driver 582.99](TeslaP6.png)
+
 The patch works on the Tesla P6 as well, confirmed on a Dell P6 (GP104): driver
 `582.99`, GPU-Z correctly identifies `NVIDIA Tesla P6` with no generic/garbled name
 after patching.
+
 
 **The kernel patch is unchanged.** `nvlddmkm.sys` is a single binary shared by every
 GPU in the package, and Gate 2 disables the Tesla-WDDM license check for *any* card
