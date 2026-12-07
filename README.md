@@ -1,9 +1,13 @@
-# NVIDIA Tesla P40 WDDM Feature-Gate Bypass (Driver 582.99)
+# NVIDIA Tesla P40 / P6 WDDM Feature-Gate Bypass (Driver 582.99)
 
 Patches two feature-gates in `nvlddmkm.sys` that block WDDM mode on Tesla P40 (GP102).
 Driver 582.99 is the last official NVIDIA branch with Pascal support, so this is the
 version this repo targets going forward. Earlier writeups for 551.86 have been removed;
 the method and tooling are the same, only the offsets differ between driver builds.
+
+The same patch is confirmed working on the **Tesla P6 (GP104)** — the driver binary is
+shared across all GPUs in the package and the WDDM gate isn't model-specific, so only
+the install steps differ slightly. See [Tesla P6 (GP104)](#tesla-p6-gp104) below.
 
 ## Background
 
@@ -52,7 +56,7 @@ used.
 
 ## Requirements
 
-- Tesla P40, driver 582.99
+- Tesla P40 or Tesla P6, driver 582.99 (for P6 see the [Tesla P6](#tesla-p6-gp104) section)
 - Windows, administrator rights
 - Test signing enabled (`bcdedit /set testsigning on`), reboot required
 - Secure Boot and HVCI/Memory Integrity must be disabled — the patched driver won't
@@ -109,6 +113,9 @@ Finds the correct GPU registry subkey automatically and sets `AdapterType=1`,
 `GridLicensedFeatures=7`, `EnableMsHybrid=1`, `AllowWddmOnTesla=1`, then resets the
 device so the values take effect without a full reboot.
 
+> **Tesla P6:** use `enable_wddm_p6.bat` instead — it's identical but matches
+> `"Tesla P6"` in the device name. See the [Tesla P6](#tesla-p6-gp104) section.
+
 The script finds the card by matching `"Tesla P40"` specifically — in the registry
 subkey's `DriverDesc` for the registry step, and via WMI (`Win32_PnPSignedDriver`,
 filtered on device name and NVIDIA as manufacturer) for the PnP reset step — instead
@@ -145,6 +152,72 @@ the card after patching — driver `582.99`, name `NVIDIA Tesla P40`, no generic
 identification:
 
 ![GPU-Z showing NVIDIA Tesla P40 on driver 582.99](gpuz.png)
+
+## Tesla P6 (GP104)
+
+The patch works on the Tesla P6 as well, confirmed on a Dell P6 (GP104): driver
+`582.99`, GPU-Z correctly identifies `NVIDIA Tesla P6` with no generic/garbled name
+after patching.
+
+**The kernel patch is unchanged.** `nvlddmkm.sys` is a single binary shared by every
+GPU in the package, and Gate 2 disables the Tesla-WDDM license check for *any* card
+that hits it, not just the P40 — so the exact 6-byte patch applies byte-for-byte on
+the P6. Run `patch_p40_wddm.py` as-is; the read-verification will pass on an unmodified
+582.99 `nvlddmkm.sys` regardless of which Tesla card you have.
+
+Two card-specific things differ from the P40 procedure:
+
+### 1. Add the P6's hardware ID to the INF
+
+Driver 582.99 *does* list the Tesla P6, but only for NVIDIA's reference board subsystem
+`PCI\VEN_10DE&DEV_1BB4&SUBSYS_11C610DE`. OEM P6 modules report a different subsystem —
+a Dell P6, for example, is `PCI\VEN_10DE&DEV_1BB4&SUBSYS_07B11028`. If your card's
+subsystem isn't in the INF, Windows won't bind the driver to it (there is no bare
+`PCI\VEN_10DE&DEV_1BB4` hardware ID to fall back on).
+
+Find your card's exact hardware ID in Device Manager → the card → Details →
+"Hardware Ids" (or GPU-Z). Then add a matching line to the device list in
+`Display.Driver\nv_dispwi.inf`, reusing the same `Section026` install section the
+existing P6/P40 entries use, plus a string in `[Strings]`:
+
+```ini
+; in the [NVIDIA_Devices.NTamd64.10.0...] device-list section:
+%NVIDIA_DEV.1BB4.07B1.1028% = Section026, PCI\VEN_10DE&DEV_1BB4&SUBSYS_07B11028
+; in the [Strings] section:
+NVIDIA_DEV.1BB4.07B1.1028 = "NVIDIA Tesla P6"
+```
+
+Replace `07B1` (subsystem device) and `1028` (subsystem vendor) with your card's values
+if different — note the hardware-ID order is `SUBSYS_<subdevice><subvendor>`. A helper
+script can do this for you and preserve the INF's encoding:
+
+```
+python add_inf_device.py "Display.Driver\nv_dispwi.inf" --dev 1BB4 --subsys 07B11028
+```
+
+Because you edited the INF, the stock `.cat` no longer matches it. In Test Mode with the
+untrusted-publisher override, the embedded signature on `nvlddmkm.sys` is enough to
+install. If Windows refuses with *"hash for the file is not present in the catalog"*,
+regenerate the catalog from the edited INF and re-sign:
+
+```
+inf2cat /driver:"Display.Driver" /os:10_X64
+powershell -ExecutionPolicy Bypass -File .\sign_driver.ps1 -DriverDir "Display.Driver"
+```
+
+### 2. Use `enable_wddm_p6.bat`
+
+Identical to `enable_wddm.bat` except it matches `"Tesla P6"` (both in the registry
+`DriverDesc` scan and the WMI PnP-reset step). Everything else is the same: enable test
+signing, disable Secure Boot / HVCI, patch, sign, install via Have Disk, then verify.
+
+### Order of operations for the P6
+
+1. `patch_p40_wddm.py` on `Display.Driver\nvlddmkm.sys` (unchanged).
+2. Add the hardware ID to `nv_dispwi.inf` (`add_inf_device.py`, or by hand).
+3. `sign_driver.ps1` **after** 1 and 2, so the embedded signature covers the patched `.sys`.
+4. Install via Device Manager → Have Disk → the `Display.Driver` folder.
+5. `enable_wddm_p6.bat`, then `nvidia-smi`.
 
 ## Known limitations
 
