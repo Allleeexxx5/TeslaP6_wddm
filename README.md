@@ -64,6 +64,11 @@ used.
 
 ## How to apply
 
+> **Fastest path:** run `patch_driver.ps1` (right-click → Run with PowerShell). It extracts
+> the driver, applies the WDDM **and** power-limit patches, signs, and installs — in a few
+> prompts. See [Quick start (interactive)](#quick-start-interactive). The manual steps below
+> are what it automates and what the power-limit patch builds on.
+
 ### 1. Enable test signing
 
 ```
@@ -222,6 +227,299 @@ signing, disable Secure Boot / HVCI, patch, sign, install via Have Disk, then ve
 4. Install via Device Manager → Have Disk → the `Display.Driver` folder.
 5. `enable_wddm_p6.bat`, then `nvidia-smi`.
 
+## Tesla P6 vBIOS: raising the power limit (90 → 100/110 W)
+
+> **Status: tested, does not work.** Flashed by programmer on a Dell Tesla P6 with
+> driver 582.99, both the image with the NVGI header (`PL110_raw512k`) and the one
+> without it (`PL110_noheader_raw512k`) give **Code 43**. The card still enumerates, but
+> the driver fails to start it. The stock image works. The only difference is the 5 bytes
+> below, and the checksums are valid. So the card or the driver rejects any edit to the
+> power table. This matches the Tesla P40 research in
+> `Bios_OVerClock/p40-ram-shadow-overclock-main` ("Multiple direct physical VBIOS edits
+> failed during initialization"). That research raised the P40 limit from 250 to 300 W by
+> editing the driver's in-RAM copy of the vBIOS instead of the flash, on Linux. The rest
+> of this section documents what was tried, so nobody has to repeat it.
+>
+> **The same idea is now implemented for Windows** — a small detour added to
+> `nvlddmkm.sys` that rewrites the power limit in the driver's RAM copy of the vBIOS, so
+> the physical ROM stays stock and the card's POST integrity check is never involved. See
+> [Raising the power limit via a driver patch](#raising-the-power-limit-via-a-driver-patch-tesla-p6-and-p40-working).
+
+The Dell Tesla P6 (vBIOS `86.04.68.00.01`) ships with a 90 W power limit (minimum 70 W).
+`nvidia-smi -pl` cannot go above the vBIOS maximum, so the only way to raise the limit is
+to edit the vBIOS. These images change **only the power limit**. Clock, voltage and memory
+tables stay byte-identical to stock.
+
+Why only the power limit: with a fixed power budget the card throttles on power before it
+reaches its clock ceiling, so higher clocks in the vBIOS gain little. Spend the extra
+watts with reversible runtime clock offsets instead, if your overclocking tool can attach
+to the card in WDDM mode.
+
+### What is changed
+
+Five bytes, all inside the **Power Policy Table**. The table is found through the BIT
+(BIOS Information Table): token `0x50` (`PERF_PTRS` v2), field 11 "Power Policy Table
+Pointer". It starts at file offset `0x20667`. File offsets below are for a file that
+begins with the NVGI header (an nvflash `.rom` or a full chip dump):
+
+| File offset | Field | Stock | 100 W image | 110 W image |
+|---|---|---|---|---|
+| `0x206EB` | minimum | 70 000 mW | unchanged | unchanged |
+| `0x206EF` | default | 90 000 mW | 100 000 mW | 110 000 mW |
+| `0x206F3` | maximum | 90 000 mW | 100 000 mW | 110 000 mW |
+| `0x2BDFF` | checksum compensation byte | `0x83` | `0x15` | `0xA7` |
+
+The values are little-endian `uint32` in milliwatts. The byte at `0x2BDFF` keeps the 8-bit
+checksum of PCI image 0 (`0xA00`–`0x2C7FF`) at zero. In every file, both PCI images
+(legacy and UEFI) sum to zero. The offsets are only valid for this exact vBIOS; for any
+other version, locate the Power Policy Table through the BIT first.
+
+Leave these alone:
+
+- The other `90 000` values in the dump (around `0x40xxx`) are InfoROM black-box
+  records. Each one carries a timestamp, so they are logs, not settings.
+- The values 60/55/50/45 W just before the table are left at stock. They look like
+  platform step-down levels (battery/thermal), but that is not verified.
+
+### Files (`Bios_OVerClock/`)
+
+| File | Size | Use |
+|---|---|---|
+| `p6_stock.rom` | 301 568 B | stock, from `nvflash --save` (recovery via nvflash) |
+| `p6_pl100.rom`, `p6_pl110.rom` | 301 568 B | for nvflash |
+| `Tesla/W25Q40EW1.8V_ori.BIN` | 524 368 B | stock chip dump (recovery via programmer) |
+| `Tesla/W25Q40EW1.8V_PL100.BIN`, `..._PL110.BIN` | 524 368 B | programmer, same format as the dump |
+| `Tesla/W25Q40EW1.8V_PL100_raw512k.bin`, `..._PL110_raw512k.bin` | 524 288 B | programmer, exactly the chip size |
+| `Tesla/W25Q40EW1.8V_PL100_noheader_raw512k.bin`, `..._PL110_noheader_raw512k.bin` | 524 288 B | programmer, NVGI header removed (fallback, see below) |
+
+The chip is a 512 KiB W25Q40EW (1.8 V). The programmer software appends an 80-byte
+`-Configuration-` trailer to its dumps, which makes them 524 368 B instead of 524 288 B.
+The trailer is not part of the chip. Use the full-dump files with the same programmer
+software that made the dump, and the `raw512k` files with anything else.
+
+### The NVGI header: keep it or remove it
+
+Every file of this vBIOS starts with a `0xA00`-byte block with the signature `NVGI`. The
+standard PCI expansion ROM (`55 AA` … `PCIR`) starts after it, at `0xA00`. NVIDIA's BIT
+documentation only says that a firmware file "may contain data for HW consumption
+preceding the PCI Expansion ROM". On this card the block contains a list of register
+writes (addresses `0x0008xxxx`, including the IDs `10DE:11C6`) followed by a code-like
+region. No CRC32, MD5, SHA-1, SHA-256 or SHA-384 of the image was found in it.
+
+The tweaker's author recommends removing the header ("keeping the vbios header might
+result in a bricked card"), but gives no reason and says testing was limited. The
+evidence on this card does not settle it either way:
+
+- The stock chip contains the header, and the card works with it. The "keep" images
+  differ from that working layout by the 5 bytes above only.
+- A header-less image did not stop the card from enumerating. Code 43 is a driver error
+  on a device that Windows has found. That image also had modified clocks, so it proves
+  nothing about the header on its own.
+- BIT pointers are relative to the start of the PCI image (`55 AA`), not to the start of
+  the file. Removing the header therefore does not break references inside the vBIOS.
+
+Result: both variants give Code 43, so the header is not what decides it. The edited
+power table is rejected either way.
+
+### Flashing
+
+**Programmer (reliable).** Write the chosen image to the W25Q40EW with a 1.8 V adapter.
+Keep `Tesla/W25Q40EW1.8V_ori.BIN` for recovery.
+
+**nvflash (no disassembly, not working yet).**
+
+- Stock `nvflashk` rejects the edited image with `Invalid firmware image detected`.
+- OMGVflash v5.780 (a fully patched nvflash) accepts the image, and `-6` overrides the
+  subsystem ID mismatch.
+- The write itself then failed with `PROGRAMMING ERROR: EEPROM Program failed`, most likely
+  because of flash write protection. Whether `--protectoff` can lift it on this module is
+  not known yet. If it can't, the protection is in hardware and only a programmer will do.
+
+```
+OMGVflash.exe --protectoff
+OMGVflash.exe -6 p6_pl100.rom
+```
+
+### Verify
+
+- `nvidia-smi -q -d POWER`: `Max Power Limit` should read 100 W (or 110 W).
+- Device Manager: no Code 43.
+- Watch temperatures under sustained load. The test laptop originally shipped with a
+  Quadro P5000 Mobile (also GP104) rated at 100 W, so 100 W is within what its cooling
+  and MXM power delivery were designed for. 110 W is above that.
+- If `Max Power Limit` is right but the card still caps lower under load, the platform
+  step-down levels mentioned above are the next thing to check.
+
+### Why not use Nvidia-vBIOS-Clock-Power-Tweaker as shipped
+
+The first attempt used the tweaker as shipped, and the card came back with Code 43. That
+output differed from stock in 28 bytes, after accounting for the removed header:
+
+- **The header was removed.** "Remove" was the default.
+- **The base clock was raised above the stock boost.** The P6 has only two distinct
+  clocks (1012 and 1506 MHz). The tool labelled them "boost" and "max" and left "base"
+  empty, so raising "boost" actually wrote a base clock of 1582 MHz, above the stock boost
+  of 1506 MHz. The order check could not catch this.
+- **Unrelated bytes were rewritten.** The tool rewrote the power-slider bytes and set
+  arbitrary VP limits.
+
+The tweaker's checksum fix was correct, so the checksum was not the cause. The copy in
+`Bios_OVerClock/Nvidia-vBIOS-Clock-Power-Tweaker-main` has these bugs fixed (see the
+"Local changes" section of its README). A power-only edit saved with the fixed tool is
+byte-identical to `p6_pl100.rom`.
+
+## Raising the power limit via a driver patch (Tesla P6 and P40, working)
+
+Because flashing an edited power table gives Code 43 (above), the power limit is raised
+the same way the Tesla P40 research did it on Linux: **leave the physical ROM stock and
+edit the writable copy of the vBIOS that the driver builds in host RAM** during init,
+before it reads the Power Policy Table out of that copy. The card's own firmware
+authentication never sees the change, so it initializes normally; only the driver's RAM
+copy carries the higher limit.
+
+`patch_powerlimit.py` does this as a second patch on top of the WDDM-patched
+`nvlddmkm.sys` (driver `582.99`). Driver 582.99 is one unified binary for every Pascal
+card, so the hook and object layout are identical across cards; only four immediates in
+the injected routine differ per card (the scan signature, the target, the checksum-comp
+offset and the delta). Two profiles are built in:
+
+| Profile | Card | Stock → target | Scan signature | Checksum byte |
+|---|---|---|---|---|
+| `p6`  | Tesla P6 (GP104, `DEV_1BB4`)  | 90 W → 100/110 W | `90 5F 01 00` ×2 (90 000 mW) | `power_pos + 0xB710` |
+| `p40` | Tesla P40 (GP102, `DEV_1B38`) | 250 W → 300 W    | `90 D0 03 00` ×2 (250 000 mW) | `power_pos + 0x7D4D` |
+
+(`patch_p6_powerlimit.py` is the older P6-only equivalent; `patch_powerlimit.py`
+supersedes it and produces byte-identical P6 output.)
+
+### Quick start (interactive)
+
+`patch_driver.ps1` does the whole flow in a few prompts: right-click it → **Run with
+PowerShell** (it self-elevates for signing/installing). It:
+
+1. finds Python;
+2. gets the 582.99 driver — either an **already-extracted `Display.Driver` folder**, or it
+   **extracts one from the NVIDIA installer `.exe`** for you (NVIDIA installers are 7-Zip
+   self-extracting archives, so this needs [7-Zip](https://www.7-zip.org/); install it with
+   `winget install 7zip.7zip` if you don't have it). Extraction lands in `_nvidia_extracted\`;
+3. asks the card (P6/P40) and the wattage;
+4. copies the folder and patches `nvlddmkm.sys` — WDDM gate patch (`patch_p40_wddm.py`,
+   skipped if already applied) then the power-limit patch (`patch_powerlimit.py`);
+5. signs the `.sys` and `.cat` (`sign_driver.ps1`);
+6. offers to install it (`pnputil /add-driver /install`) and run the WDDM enable script,
+   after checking that Test Mode is on.
+
+Everything in the manual sections below is what it automates.
+
+Prebuilt, ready-to-sign driver folders are also included:
+`Display.Driver_PL100`, `Display.Driver_PL110` (P6) and `Display.Driver_P40_PL300` (P40) —
+sign one with `sign_driver.ps1 -DriverDir <folder>` and install it.
+
+### How it works
+
+The RM function that parses the vBIOS BIT structure is entered with `RCX` = the `bios`
+object. By then the NVGI header has been stripped, so the shadow starts at the PCI image
+(`55 AA`). The shadow pointer is `[RCX+0x2E8]` and its size `[RCX+0x2F0]` — the **same
+object layout** as the P40's `bios+0x2e8` / `bios+0x2f0`.
+
+The patch installs an 8-byte detour (`E9 rel32`) at that function's entry (file
+`0x1798B0`, runtime `0x14017A0B0`) into a new executable section `.nvpl` (130 bytes). The
+routine there:
+
+1. loads the shadow pointer and size, and bails out unless the shadow starts with `55 AA`;
+2. scans for the card's power signature — the two adjacent equal uint32 of the default and
+   maximum power (P6: `90 5F 01 00` ×2 = 90 000 mW; P40: `90 D0 03 00` ×2 = 250 000 mW),
+   which occurs exactly once in a stock image;
+3. rewrites both dwords to the requested wattage;
+4. subtracts the byte-sum delta from the checksum compensation byte at
+   `power_pos + checksum_rel` (P6 `0xB710`, P40 `0x7D4D`), so the additive 8-bit checksum
+   of the containing image is unchanged — the same byte an offline ROM editor fixes;
+5. runs the 8 original stolen bytes verbatim (`40 53 55 57 48 83 EC 40` =
+   `push rbx; push rbp; push rdi; sub rsp,0x40`) and jumps back to `0x14017A0B8`.
+
+Every step is guarded by an exact-byte check, so on a card whose signature is absent (or
+on any other layout) the routine no-ops instead of corrupting the shadow — a P6 build run
+on a P40 simply does nothing, and vice versa. It is idempotent (after the first run the
+signature is gone, so a re-entry finds nothing) and register-safe (it saves and restores
+flags and every register it touches, and preserves `RCX`).
+
+The in-file edits are: strip the Authenticode signature (the size changes, so it has to be
+re-signed anyway), append the `.nvpl` section, bump `NumberOfSections` / `SizeOfImage` /
+the PE checksum, and write the 8-byte detour. The WDDM gate patches and everything else
+are left byte-for-byte unchanged.
+
+### Build
+
+```
+# Tesla P6 (GP104)
+python patch_powerlimit.py Display.Driver\nvlddmkm.sys PowerLimit\pl100\nvlddmkm.sys p6 100
+python patch_powerlimit.py Display.Driver\nvlddmkm.sys PowerLimit\pl110\nvlddmkm.sys p6 110
+# Tesla P40 (GP102)
+python patch_powerlimit.py Display.Driver\nvlddmkm.sys PowerLimit\p40_pl300\nvlddmkm.sys p40 300
+```
+
+Run it on your already-WDDM-patched `nvlddmkm.sys`. No third-party Python modules are
+needed. Before writing, the script verifies the output itself:
+
+- structural PE checks (section added and executable, detour is `E9` to `.nvpl`, stolen
+  bytes verbatim, routine jumps back to the resume address, signature/target/checksum-rel
+  immediates correct, **both WDDM gates still intact**);
+- a logic self-check that **emulates the routine against the real card ROM**
+  (`Bios_OVerClock/GP104_noheader.rom` for the P6, `GP102_noheader.rom` for the P40):
+  the signature must be unique and land at the expected offset, the power fields must read
+  the requested wattage, and the additive checksum of the containing image must be
+  unchanged (for the P6 that image sums to 0; the check verifies the sum is preserved
+  either way, and that both the power bytes and the pad byte lie in the same region).
+
+Prebuilt results are in `PowerLimit/pl100/`, `PowerLimit/pl110/` and `PowerLimit/p40_pl300/`.
+
+### Install
+
+1. `python patch_powerlimit.py ...` to produce the patched `nvlddmkm.sys`.
+2. Copy the whole `Display.Driver` folder, drop the patched `.sys` over its `nvlddmkm.sys`,
+   then re-sign the `.sys` and the `.cat` and trust the cert:
+   `powershell -ExecutionPolicy Bypass -File sign_driver.ps1 -DriverDir <that folder>`
+   (the stale `.cat` hash is tolerated in Test Mode because the `.sys` carries a valid
+   embedded signature from the trusted test cert).
+3. Test Mode on (`bcdedit /set testsigning on`, reboot), Secure Boot / HVCI off — same
+   requirements as the WDDM patch.
+4. Install the driver package (Device Manager → Update driver → Have Disk → `nv_dispwi.inf`),
+   then run the WDDM enable script (`enable_wddm_p6.bat` for the P6).
+
+### Verify
+
+- `nvidia-smi -q -d POWER` → `Max Power Limit` should read the new wattage (P6 100/110 W,
+  P40 300 W) and `Default Power Limit` should match (both the default and the max are
+  raised, so the limit applies without an `nvidia-smi -pl` call — which WDDM often refuses
+  anyway).
+- No Code 43 in Device Manager; the card initializes normally.
+- Under sustained load, confirm the card actually **draws** above its stock limit — a
+  higher reported limit that never translates into higher measured power is not a win (the
+  distinction the P40 `METHOD.md` draws between a policy readback and a loaded result).
+  `nvidia-smi dmon -s p` while a GPU workload runs shows the `pwr` column.
+
+For the P6, 100 W is within what this laptop's cooling and MXM power delivery were built
+for (it shipped with a 100 W Quadro P5000 Mobile, also GP104); 110 W is above that. For the
+P40, 250 → 300 W is what the Linux host-RAM research used. Watch temperatures.
+
+### Status and recovery
+
+**Tesla P6 — confirmed working on a Dell Tesla P6**, driver `582.99`, WDDM. `nvidia-smi -q
+-d POWER` reports `Max / Default / Current = 100.00 W` (`pl100`) or `110.00 W` (`pl110`),
+`Min 70.00 W`, no Code 43. Under a FurMark load the `pwr` column reaches **103–106 W** at
+100 % utilisation (temp ~55 °C), so the higher limit is real draw, not just a readback.
+110 W going through means there is no 100 W platform/SBIOS cap on the reported limit on
+this chassis.
+
+**Tesla P40 — built and verified offline**, derived and self-checked against a real P40
+vBIOS (`86.04.?? / 24576.161020`, same table layout as the Linux research card: stock
+clock values `0x02fd` / `0x02fd8bf6` match, and the `0x37fff` checksum byte and `0x302b2`
+power table line up). An on-hardware test is the remaining step for the P40.
+
+Both are also verified offline before each build (PE re-parse, end-to-end disassembly, and
+the ROM-logic emulation above). Because the physical ROM is untouched, the worst case from
+a bad build is a BSOD or Code 43 during init, undone by reinstalling the stock `582.99`
+driver.
+
 ## Known limitations
 
 - Specific to 582.99. Porting to other versions means re-locating both offsets;
@@ -244,6 +542,15 @@ signing, disable Secure Boot / HVCI, patch, sign, install via Have Disk, then ve
   bypass is scoped to this GPU rather than acting as a general license-check
   defeat for anyone with any Tesla/GRID card. Until this is done, treat this patch
   as "disables the Tesla WDDM license check entirely," not as "a P40-specific fix."
+- ~~Raise the Tesla P6 power limit (90 → 100/110 W) without flashing.~~ **Done** — see
+  [Raising the power limit via a driver patch](#raising-the-power-limit-via-a-driver-patch-tesla-p6-and-p40-working)
+  and `patch_powerlimit.py`. The host-RAM shadow method from
+  `Bios_OVerClock/p40-ram-shadow-overclock-main` is ported to Windows as a detour on
+  `nvlddmkm.sys`: it edits the driver's in-RAM copy of the vBIOS (shadow at `bios+0x2E8`,
+  size at `bios+0x2F0`, same layout as the P40) and leaves the physical ROM stock. Confirmed
+  on the P6: `nvidia-smi` reports 100/110 W and FurMark pulls 103–106 W under load. The same
+  tool has a `p40` profile (250 → 300 W), derived and verified offline against a real P40
+  vBIOS; an on-hardware P40 test is the only open item.
 
 ## Credits
 
